@@ -1,0 +1,175 @@
+name: Build NixOS ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create a GitHub Release with the built ISO and SHA256 checksum"
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: "Optional tag name for manual release (default: nixos-bcachefs-YYYYMMDD-<sha>)"
+        type: string
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iso-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-iso:
+    name: Build NixOS bcachefs ISO (x86_64-linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = false
+
+      - name: Read flake metadata
+        id: meta
+        run: |
+          if [ ! -f flake.lock ]; then
+            echo "::error::flake.lock is missing. Commit a valid flake.lock for reproducible builds."
+            exit 1
+          fi
+
+          METADATA="$(nix flake metadata --json --no-write-lock-file)"
+          NIXPKGS_REV="$(echo "$METADATA" | jq -r '.locks.nodes.nixpkgs.locked.rev')"
+          NIXPKGS_LAST_MODIFIED="$(echo "$METADATA" | jq -r '.locks.nodes.nixpkgs.locked.lastModified')"
+          NIXPKGS_DATE="$(date -u -d "@${NIXPKGS_LAST_MODIFIED}" +%Y-%m-%dT%H:%M:%SZ)"
+
+          echo "nixpkgs_rev=${NIXPKGS_REV}" >> "$GITHUB_OUTPUT"
+          echo "nixpkgs_date=${NIXPKGS_DATE}" >> "$GITHUB_OUTPUT"
+          echo "Pinned nixpkgs revision: ${NIXPKGS_REV} (${NIXPKGS_DATE})"
+
+      - name: Build NixOS ISO
+        run: |
+          nix build .#iso --no-write-lock-file --print-build-logs
+
+      - name: Prepare ISO and SHA256 checksum
+        id: package
+        env:
+          NIXPKGS_REV: ${{ steps.meta.outputs.nixpkgs_rev }}
+          NIXPKGS_DATE: ${{ steps.meta.outputs.nixpkgs_date }}
+        run: |
+          mkdir -p dist
+          shopt -s nullglob
+          ISOS=(result/iso/*.iso)
+          if [ "${#ISOS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 ISO in result/iso/, found ${#ISOS[@]}"
+            ls -la result/iso/ || true
+            exit 1
+          fi
+
+          ISO_PATH="${ISOS[0]}"
+          ISO_NAME="$(basename "$ISO_PATH")"
+          cp -L "$ISO_PATH" "dist/${ISO_NAME}"
+
+          (
+            cd dist
+            sha256sum "${ISO_NAME}" > "${ISO_NAME}.sha256"
+          )
+
+          ISO_SIZE="$(du -h "dist/${ISO_NAME}" | cut -f1)"
+          ISO_SHA256="$(cut -d ' ' -f1 "dist/${ISO_NAME}.sha256")"
+
+          echo "iso_name=${ISO_NAME}" >> "$GITHUB_OUTPUT"
+          echo "iso_size=${ISO_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${ISO_SHA256}" >> "$GITHUB_OUTPUT"
+
+          ls -lh dist/
+          cat "dist/${ISO_NAME}.sha256"
+
+          {
+            echo "## NixOS bcachefs ISO Build Summary"
+            echo ""
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            echo "| ISO File | \`${ISO_NAME}\` |"
+            echo "| Size | ${ISO_SIZE} |"
+            echo "| SHA256 | \`${ISO_SHA256}\` |"
+            echo "| nixpkgs (\`nixos-unstable\`) | \`${NIXPKGS_REV}\` |"
+            echo "| nixpkgs Timestamp | \`${NIXPKGS_DATE}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nixos-bcachefs-iso
+          path: dist/*
+          retention-days: 14
+
+      - name: Create GitHub Release
+        if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.create_release) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          NIXPKGS_REV: ${{ steps.meta.outputs.nixpkgs_rev }}
+          NIXPKGS_DATE: ${{ steps.meta.outputs.nixpkgs_date }}
+          ISO_NAME: ${{ steps.package.outputs.iso_name }}
+          ISO_SIZE: ${{ steps.package.outputs.iso_size }}
+          ISO_SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+          else
+            TAG="nixos-bcachefs-$(date -u +%Y%m%d)-${COMMIT_SHA:0:7}"
+          fi
+
+          cat > release-notes.md <<EOF
+          ## NixOS Minimal ISO (\`nixos-unstable\`) with bcachefs
+
+          - **ISO:** \`${ISO_NAME}\` (${ISO_SIZE})
+          - **SHA256:** \`${ISO_SHA256}\`
+          - **Architecture:** \`x86_64-linux\`
+          - **nixpkgs (\`nixos-unstable\`):** \`${NIXPKGS_REV}\` (${NIXPKGS_DATE})
+          - **Kernel:** \`linuxPackages_latest\` with \`bcachefs\` support enabled
+
+          ### Verify checksum
+
+          \`\`\`bash
+          sha256sum -c ${ISO_NAME}.sha256
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" dist/* \
+              --title "NixOS bcachefs ISO (${TAG})" \
+              --notes-file release-notes.md \
+              --target "$COMMIT_SHA"
+          fi
